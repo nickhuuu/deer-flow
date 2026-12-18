@@ -4,10 +4,11 @@ import asyncio
 import json
 import logging
 import threading
-from collections.abc import Mapping
+import time
+from collections.abc import Callable, Collection, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from langchain_core.tools import BaseTool
 
@@ -28,6 +29,14 @@ if TYPE_CHECKING:
     from deerflow.mcp.session_pool import MCPSessionPool
 
 logger = logging.getLogger(__name__)
+
+# Maximum number of selective rediscovery retries per missing server within
+# one applied MCP revision. The initial discovery pass is attempt 0; one later
+# request targeting that server may retry it once. A second failure exhausts
+# the retry budget for the current revision so repeated requests do not hammer
+# a persistently unavailable server until the configuration changes or the
+# cache is explicitly reset.
+MAX_SELECTIVE_DISCOVERY_RETRIES = 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,12 +123,137 @@ class _ServerToolCacheEntry:
     result: ServerDiscoveryResult = field(repr=False)
 
 
+@dataclass(slots=True)
+class _ServerDiscoveryFailure:
+    """Tracks selective-retry eligibility for one server that failed discovery.
+
+    ``snapshot`` binds the failure record to the server's canonical config
+    identity at publication time, and ``interceptors`` binds it to the global
+    interceptor chain. Both are excluded from ``repr`` because snapshots may
+    carry resolved credentials.
+    """
+
+    snapshot: str = field(repr=False)
+    interceptors: str = field(repr=False)
+    retries_attempted: int = 0
+    in_flight: bool = False
+    last_failed_at: float = 0.0
+
+    def is_exhausted(self, *, max_retries: int) -> bool:
+        """Return whether this server has used its selective-retry budget."""
+        return self.retries_attempted >= max_retries
+
+    def is_retryable(self, *, max_retries: int) -> bool:
+        """Return whether a caller may start a new selective retry right now."""
+        return not self.in_flight and not self.is_exhausted(max_retries=max_retries)
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectiveRetryPlan:
+    """Classification of missing servers within one caller's selection."""
+
+    to_retry: tuple[str, ...]
+    in_flight: tuple[str, ...]
+    exhausted: tuple[str, ...]
+
+
+@dataclass(slots=True)
+class _SelectiveRetryState:
+    """Per-revision missing-server state supporting selective discovery retries.
+
+    Bound to the exact ``_cache_generation`` and ``_applied_mcp_revision`` that
+    published the partial catalog. Any config reconciliation, cache reset, or
+    generation bump invalidates this state so retries from an older revision
+    can never merge into a newer catalog.
+    """
+
+    generation: int
+    revision: _AppliedMcpRevision
+    enabled_names: tuple[str, ...]
+    extensions_config: Any = field(repr=False)
+    stdio_fingerprints: Mapping[str, str]
+    failures: dict[str, _ServerDiscoveryFailure]
+
+    def matches_active_cache(
+        self,
+        *,
+        initialized: bool,
+        generation: int,
+        revision: _AppliedMcpRevision | None,
+    ) -> bool:
+        """Return True only when this state belongs to the live published cache."""
+        if not initialized:
+            return False
+        if self.generation != generation:
+            return False
+        if revision is None or self.revision is not revision:
+            return False
+        return True
+
+    def normalize_selection(self, server_names: Collection[str] | None) -> tuple[str, ...]:
+        """Resolve a caller selection in declaration order across enabled servers."""
+        if server_names is None:
+            return self.enabled_names
+        requested = set(server_names)
+        selected: list[str] = []
+        for name in self.enabled_names:
+            if name in requested:
+                selected.append(name)
+        return tuple(selected)
+
+    def plan_selection(
+        self,
+        server_names: Collection[str] | None,
+        *,
+        max_retries: int,
+    ) -> _SelectiveRetryPlan:
+        """Split missing servers in ``server_names`` by retry eligibility."""
+        selected = self.normalize_selection(server_names)
+        to_retry: list[str] = []
+        in_flight: list[str] = []
+        exhausted: list[str] = []
+        for name in selected:
+            failure = self.failures.get(name)
+            if failure is None:
+                continue
+            if failure.in_flight:
+                in_flight.append(name)
+            elif failure.is_retryable(max_retries=max_retries):
+                to_retry.append(name)
+            else:
+                exhausted.append(name)
+        return _SelectiveRetryPlan(
+            to_retry=tuple(to_retry),
+            in_flight=tuple(in_flight),
+            exhausted=tuple(exhausted),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _SelectiveRetryClaim:
+    """Snapshot of the revision and targets claimed for one selective retry."""
+
+    generation: int
+    targets: tuple[str, ...]
+    pool: "MCPSessionPool"
+    revision: _AppliedMcpRevision
+    extensions_config: Any = field(repr=False)
+    effective_snapshot: str = field(repr=False)
+    lifecycle_tokens: Mapping[str, str]
+    reset_signature: _ConfigSignature | None
+    stdio_fingerprints: Mapping[str, str]
+    enabled_names: tuple[str, ...]
+
+
 _mcp_tools_cache: list[BaseTool] | None = None
 # Per-server published discovery results, keyed by server name. Deliberately
 # separate from the flattened ``_mcp_tools_cache`` so an unchanged server's exact
 # ``BaseTool`` objects can be reused without re-running discovery. The
 # reconciliation and initialization paths populate and selectively evict it.
 _server_tool_cache: dict[str, _ServerToolCacheEntry] = {}
+# Partial-catalog retry tracker for the currently published revision. Set only
+# when at least one buildable enabled deployment server failed discovery.
+_selective_retry_state: _SelectiveRetryState | None = None
 _cache_initialized = False
 _init_lock = threading.RLock()  # Guards cache state transitions.
 _init_condition = threading.Condition(_init_lock)
@@ -683,8 +817,10 @@ def _invalidate_published_tools_locked() -> None:
     sessions keep serving. Caller must hold ``_init_condition``.
     """
     global _mcp_tools_cache, _cache_initialized, _mcp_config_snapshot, _cache_generation
+    global _selective_retry_state
 
     _mcp_tools_cache = None
+    _selective_retry_state = None
     _cache_initialized = False
     _mcp_config_snapshot = None
     _cache_generation += 1
@@ -900,6 +1036,404 @@ def _is_cache_stale() -> bool:
     return _plan_mcp_reconciliation_locked() is not None
 
 
+def _buildable_server_names(config) -> set[str]:
+    """Return enabled deployment server names with buildable connection configs."""
+    from deerflow.mcp.client import build_servers_config
+
+    return set(build_servers_config(config))
+
+
+def _build_selective_retry_state_locked(
+    *,
+    generation: int,
+    revision: _AppliedMcpRevision | None,
+    enabled_names: Sequence[str],
+    extensions_config,
+    stdio_fingerprints: Mapping[str, str],
+    buildable_names: set[str],
+    published_groups: Mapping[str, ServerDiscoveryResult],
+) -> _SelectiveRetryState | None:
+    """Build per-server retry tracking for any missing buildable servers.
+
+    Returns ``None`` when the published catalog is complete (all buildable
+    enabled servers succeeded) or when no verified applied revision exists.
+    """
+    if revision is None:
+        return None
+    now = time.monotonic()
+    failures: dict[str, _ServerDiscoveryFailure] = {}
+    for name in enabled_names:
+        if name in published_groups:
+            continue
+        if name not in buildable_names:
+            continue
+        snapshot = revision.server_snapshots.get(name)
+        if snapshot is None:
+            continue
+        failures[name] = _ServerDiscoveryFailure(
+            snapshot=snapshot,
+            interceptors=revision.interceptors,
+            retries_attempted=0,
+            in_flight=False,
+            last_failed_at=now,
+        )
+    if not failures:
+        return None
+    return _SelectiveRetryState(
+        generation=generation,
+        revision=revision,
+        enabled_names=tuple(enabled_names),
+        extensions_config=extensions_config,
+        stdio_fingerprints=dict(stdio_fingerprints),
+        failures=failures,
+    )
+
+
+def _active_selective_retry_state_locked() -> _SelectiveRetryState | None:
+    """Return the active selective-retry tracker if it matches live cache state."""
+    state = _selective_retry_state
+    if state is None:
+        return None
+    if not state.matches_active_cache(
+        initialized=_cache_initialized,
+        generation=_cache_generation,
+        revision=_applied_mcp_revision,
+    ):
+        return None
+    return state
+
+
+def _has_pending_selective_retry_locked(server_names: Collection[str] | None) -> bool:
+    """Return True when ``server_names`` has retryable or in-flight missing servers."""
+    state = _active_selective_retry_state_locked()
+    if state is None:
+        return False
+    plan = state.plan_selection(server_names, max_retries=MAX_SELECTIVE_DISCOVERY_RETRIES)
+    return bool(plan.to_retry or plan.in_flight)
+
+
+def _claim_selective_retry_locked(
+    server_names: Collection[str] | None,
+) -> tuple[_SelectiveRetryClaim | None, tuple[str, ...], int]:
+    """Claim eligible missing servers in ``server_names`` under ``_init_condition``.
+
+    Returns ``(claim, in_flight_wait_names, observed_generation)``. Any server
+    in ``claim.targets`` is atomically marked ``in_flight = True`` before the
+    caller leaves the lock, deduplicating concurrent retries for that server
+    while leaving healthy servers and unrelated missing servers unblocked.
+    """
+    from deerflow.mcp.session_pool import get_session_pool
+
+    state = _active_selective_retry_state_locked()
+    if state is None:
+        return None, (), _cache_generation
+
+    plan = state.plan_selection(server_names, max_retries=MAX_SELECTIVE_DISCOVERY_RETRIES)
+    if not plan.to_retry:
+        return None, plan.in_flight, state.generation
+
+    for name in plan.to_retry:
+        state.failures[name].in_flight = True
+
+    claim = _SelectiveRetryClaim(
+        generation=state.generation,
+        targets=plan.to_retry,
+        pool=get_session_pool(),
+        revision=state.revision,
+        extensions_config=state.extensions_config,
+        effective_snapshot=state.revision.effective_snapshot,
+        lifecycle_tokens=dict(state.revision.lifecycle_tokens),
+        reset_signature=_cache_reset_marker_signature,
+        stdio_fingerprints=dict(state.stdio_fingerprints),
+        enabled_names=state.enabled_names,
+    )
+    return claim, plan.in_flight, state.generation
+
+
+def _wait_for_selective_retry(generation: int, server_names: tuple[str, ...]) -> None:
+    """Wait until in-flight retries for ``server_names`` finish or cache resets."""
+
+    def _ready() -> bool:
+        if _cache_generation != generation:
+            return True
+        state = _active_selective_retry_state_locked()
+        if state is None:
+            return True
+        for name in server_names:
+            failure = state.failures.get(name)
+            if failure is not None and failure.in_flight:
+                return False
+        return True
+
+    with _init_condition:
+        _init_condition.wait_for(_ready)
+
+
+def _post_retry_config_matches(
+    claim: _SelectiveRetryClaim,
+) -> tuple[bool, Path | None, _ConfigSignature | None, _ConfigSignature | None]:
+    """Verify that neither config nor shared reset marker drifted during retry."""
+    post_path, post_sig = _current_config_state()
+    post_reset_signature = _current_cache_reset_marker_signature(post_path)
+    if post_reset_signature != claim.reset_signature:
+        return False, post_path, post_sig, post_reset_signature
+
+    with _init_condition:
+        same_pinned_file = post_path is not None and post_sig is not None and post_path == _config_path and post_sig == _config_signature
+        same_unconfigured = post_path is None and post_sig is None and _initialized_without_config
+
+    if same_pinned_file or same_unconfigured:
+        return True, post_path, post_sig, post_reset_signature
+
+    if post_path is not None and post_sig is not None:
+        post_loaded = _read_stable_mcp_revision(post_path, post_sig)
+        if post_loaded is None:
+            return False, post_path, post_sig, post_reset_signature
+        _post_config, post_revision = post_loaded
+        matches = post_revision.effective_snapshot == claim.effective_snapshot and post_revision.lifecycle_tokens == claim.lifecycle_tokens
+        return matches, post_path, post_sig, post_reset_signature
+
+    if post_path is not None:
+        return False, post_path, post_sig, post_reset_signature
+
+    from deerflow.config.extensions_config import ExtensionsConfig
+
+    try:
+        fallback_snapshot = _effective_mcp_config_snapshot(ExtensionsConfig.from_file())
+    except Exception as exc:
+        logger.warning(
+            "Could not load extensions config after selective MCP retry (%s); discarding result",
+            type(exc).__name__,
+        )
+        return False, post_path, post_sig, post_reset_signature
+    recheck_path, recheck_sig = _current_config_state()
+    if recheck_path is not None or recheck_sig is not None:
+        return False, post_path, post_sig, post_reset_signature
+    matches = fallback_snapshot == claim.effective_snapshot and claim.lifecycle_tokens == {}
+    return matches, post_path, post_sig, post_reset_signature
+
+
+def _abort_selective_retry_locked(claim: _SelectiveRetryClaim, *, count_attempt: bool) -> None:
+    """Release ``in_flight`` markers for ``claim`` under ``_init_condition``."""
+    state = _active_selective_retry_state_locked()
+    if state is not None and state.generation == claim.generation:
+        now = time.monotonic()
+        for name in claim.targets:
+            failure = state.failures.get(name)
+            if failure is None:
+                continue
+            failure.in_flight = False
+            if count_attempt:
+                failure.retries_attempted += 1
+                failure.last_failed_at = now
+    _init_condition.notify_all()
+
+
+def _commit_selective_retry_locked(
+    claim: _SelectiveRetryClaim,
+    discovered_groups: Mapping[str, ServerDiscoveryResult],
+    *,
+    config_matches: bool,
+    post_path: Path | None,
+    post_sig: _ConfigSignature | None,
+    post_reset_signature: _ConfigSignature | None,
+) -> tuple[list[BaseTool], "MCPSessionPool | None"]:
+    """Atomically merge selective-retry results into the live published cache.
+
+    Caller must hold ``_init_condition``. Existing healthy servers keep their
+    exact ``_ServerToolCacheEntry`` objects, tool instances, and live stdio
+    bindings without restart. Returns ``(current_tools, retired_pool)``.
+    """
+    global _mcp_tools_cache, _selective_retry_state
+    global _config_path, _config_signature, _cache_reset_marker_signature
+
+    from deerflow.mcp.tools import _flatten_server_tool_groups
+
+    state = _active_selective_retry_state_locked()
+    if state is None or state.generation != claim.generation:
+        logger.info("MCP cache was reset during selective retry; discarding stale result")
+        _init_condition.notify_all()
+        return list(_mcp_tools_cache or []), None
+
+    publish = config_matches
+    if publish:
+        for name, result in discovered_groups.items():
+            if not _binding_matches(result, name, claim.stdio_fingerprints.get(name), claim.pool):
+                logger.warning(
+                    "MCP binding for retried server '%s' rotated during selective retry; discarding result",
+                    name,
+                )
+                publish = False
+                break
+
+    if publish:
+        for name, entry in _server_tool_cache.items():
+            if not _binding_matches(entry.result, name, claim.stdio_fingerprints.get(name), claim.pool):
+                logger.warning(
+                    "MCP binding for cached server '%s' rotated during selective retry; discarding result",
+                    name,
+                )
+                publish = False
+                break
+
+    if not publish:
+        logger.warning("MCP config or binding state changed during selective retry; discarding stale result")
+        _abort_selective_retry_locked(claim, count_attempt=False)
+        plan = _plan_mcp_reconciliation_locked()
+        if plan is None:
+            _invalidate_published_tools_locked()
+            return [], None
+        retired_pool = _apply_mcp_reconciliation_locked(plan)
+        return [], retired_pool
+
+    now = time.monotonic()
+    recovered: list[str] = []
+    still_missing: list[str] = []
+    for name in claim.targets:
+        result = discovered_groups.get(name)
+        if result is not None:
+            snapshot = claim.revision.server_snapshots.get(name)
+            if snapshot is not None:
+                _server_tool_cache[name] = _ServerToolCacheEntry(
+                    snapshot=snapshot,
+                    interceptors=claim.revision.interceptors,
+                    result=result,
+                )
+            state.failures.pop(name, None)
+            recovered.append(name)
+        else:
+            failure = state.failures.get(name)
+            if failure is not None:
+                failure.in_flight = False
+                failure.retries_attempted += 1
+                failure.last_failed_at = now
+            still_missing.append(name)
+
+    if recovered:
+        candidate_groups = {name: entry.result for name, entry in _server_tool_cache.items()}
+        _mcp_tools_cache = _flatten_server_tool_groups(state.enabled_names, candidate_groups)
+        logger.info(
+            "Selective MCP retry recovered %d server(s) (%s); catalog now holds %d tool(s)",
+            len(recovered),
+            ", ".join(recovered),
+            len(_mcp_tools_cache),
+        )
+    if still_missing:
+        logger.info(
+            "Selective MCP retry did not recover %d server(s) (%s); remaining retries exhausted for current revision",
+            len(still_missing),
+            ", ".join(still_missing),
+        )
+
+    if not state.failures:
+        _selective_retry_state = None
+
+    if post_path is not None and post_sig is not None:
+        _config_path, _config_signature = post_path, post_sig
+    _cache_reset_marker_signature = post_reset_signature
+    _init_condition.notify_all()
+    return list(_mcp_tools_cache or []), None
+
+
+async def retry_missing_mcp_tools(
+    server_names: Collection[str] | None = None,
+) -> list[BaseTool]:
+    """Retry only missing deployment MCP servers matching ``server_names``.
+
+    Healthy servers already present in ``_server_tool_cache`` are neither
+    rediscovered nor restarted. Unselected missing servers are not contacted.
+    Concurrent callers requesting the same missing server coalesce onto one
+    in-flight discovery attempt; callers requesting healthy servers return
+    without waiting. Each missing server is retried at most
+    ``MAX_SELECTIVE_DISCOVERY_RETRIES`` time(s) per applied revision.
+    """
+    from deerflow.mcp.session_pool import StaleMCPBindingError
+    from deerflow.mcp.tools import get_mcp_tools_by_server
+
+    while True:
+        with _init_condition:
+            claim, in_flight_wait, observed_generation = _claim_selective_retry_locked(server_names)
+            if claim is None and not in_flight_wait:
+                return list(_mcp_tools_cache or [])
+
+        if claim is None:
+            await asyncio.to_thread(_wait_for_selective_retry, observed_generation, in_flight_wait)
+            continue
+
+        discovered_groups: dict[str, ServerDiscoveryResult] = {}
+        try:
+            discovered_groups = await get_mcp_tools_by_server(
+                extensions_config=claim.extensions_config,
+                server_names=claim.targets,
+                session_pool=claim.pool,
+            )
+        except asyncio.CancelledError:
+            with _init_condition:
+                _abort_selective_retry_locked(claim, count_attempt=False)
+            raise
+        except StaleMCPBindingError:
+            with _init_condition:
+                superseded = _cache_generation != claim.generation
+                _abort_selective_retry_locked(claim, count_attempt=False)
+            if superseded:
+                logger.info("MCP cache was reset during selective retry binding check; discarding stale attempt")
+                return []
+            raise
+        except Exception as exc:
+            with _init_condition:
+                _abort_selective_retry_locked(claim, count_attempt=True)
+                current_tools = list(_mcp_tools_cache or [])
+            logger.warning(
+                "Selective MCP retry failed for %s (%s); keeping currently cached tools",
+                ", ".join(claim.targets),
+                type(exc).__name__,
+            )
+            if not in_flight_wait:
+                return current_tools
+            await asyncio.to_thread(_wait_for_selective_retry, observed_generation, in_flight_wait)
+            continue
+
+        config_matches, post_path, post_sig, post_reset_signature = _post_retry_config_matches(claim)
+        retired_pool = None
+        with _init_condition:
+            updated_tools, retired_pool = _commit_selective_retry_locked(
+                claim,
+                discovered_groups,
+                config_matches=config_matches,
+                post_path=post_path,
+                post_sig=post_sig,
+                post_reset_signature=post_reset_signature,
+            )
+        if retired_pool is not None:
+            retired_pool.close_all_sync()
+        if not in_flight_wait:
+            return updated_tools
+        await asyncio.to_thread(_wait_for_selective_retry, observed_generation, in_flight_wait)
+
+
+def _run_cache_coroutine[T](coro_factory: Callable[[], Coroutine[Any, Any, T]]) -> T:
+    """Run an async cache helper from sync callers without double-running on error.
+
+    Only ``get_event_loop()`` may fall back to ``asyncio.run``: a
+    ``RuntimeError`` raised *by* the coroutine itself must never trigger a
+    second discovery pass that respawns stdio servers or re-fetches OAuth.
+    """
+    try:
+        loop: asyncio.AbstractEventLoop | None = asyncio.get_event_loop()
+    except RuntimeError:
+        loop = None
+
+    if loop is None or loop.is_closed():
+        return asyncio.run(coro_factory())
+    if loop.is_running():
+        import concurrent.futures
+
+        with concurrent.futures.ThreadPoolExecutor() as executor:
+            future = executor.submit(asyncio.run, coro_factory())
+            return future.result()
+    return loop.run_until_complete(coro_factory())
+
+
 def _wait_for_initialization(generation: int | None) -> None:
     """Wait for an in-flight initialization without binding to any event loop."""
     with _init_condition:
@@ -917,6 +1451,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
     global _mcp_tools_cache, _cache_initialized, _config_path, _config_signature
     global _initializing_generation, _cache_generation, _mcp_config_snapshot, _initialized_without_config
     global _cache_reset_marker_signature, _applied_mcp_revision, _server_tool_cache
+    global _selective_retry_state
 
     while True:
         with _init_condition:
@@ -938,6 +1473,9 @@ async def initialize_mcp_tools() -> list[BaseTool]:
     loaded_lifecycle = None
     loaded_fingerprints: dict[str, str] = {}
     loaded_revision = None
+    loaded_config = None
+    enabled_names: list[str] = []
+    buildable_names: set[str] = set()
     reusable_entries: dict[str, _ServerToolCacheEntry] = {}
     pending_entries: dict[str, _ServerToolCacheEntry] = {}
     candidate_groups: dict[str, ServerDiscoveryResult] = {}
@@ -1069,6 +1607,7 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                 retired_before_claim.close_all_sync()
 
         enabled_names = [name for name, server in loaded_config.get_discoverable_mcp_servers().items() if not server.uses_user_scoped_stdio_auth]
+        buildable_names = _buildable_server_names(loaded_config) if enabled_names else set()
         missing_names = [name for name in enabled_names if name not in reusable_entries]
         discovered_groups: dict[str, ServerDiscoveryResult] = {}
         try:
@@ -1187,6 +1726,15 @@ async def initialize_mcp_tools() -> list[BaseTool]:
                 _mcp_config_snapshot = post_snapshot
                 _initialized_without_config = post_path is None
                 _cache_reset_marker_signature = post_reset_signature
+                _selective_retry_state = _build_selective_retry_state_locked(
+                    generation=claim_generation,
+                    revision=loaded_revision,
+                    enabled_names=enabled_names,
+                    extensions_config=loaded_config,
+                    stdio_fingerprints=loaded_fingerprints,
+                    buildable_names=buildable_names,
+                    published_groups=candidate_groups,
+                )
                 logger.info("MCP tools initialized: %d tool(s) loaded (config path: %s)", len(_mcp_tools_cache), _config_path)
                 return _mcp_tools_cache
         finally:
@@ -1199,8 +1747,8 @@ async def initialize_mcp_tools() -> list[BaseTool]:
     return []
 
 
-def get_cached_mcp_tools() -> list[BaseTool]:
-    """Get cached MCP tools with lazy initialization.
+def get_cached_mcp_tools(*, server_names: Collection[str] | None = None) -> list[BaseTool]:
+    """Get cached MCP tools with lazy initialization and selective retries.
 
     If tools are not initialized, automatically initializes them.
     This ensures MCP tools work in both FastAPI and LangGraph Studio contexts.
@@ -1209,12 +1757,23 @@ def get_cached_mcp_tools() -> list[BaseTool]:
     and re-initializes if needed. This ensures that changes made through the
     Gateway API are reflected in the Gateway-embedded LangGraph runtime.
 
+    When the cache holds a partial catalog (one or more enabled servers failed
+    their initial discovery), a later request selectively retries only the
+    missing servers present in ``server_names`` (or all missing enabled servers
+    when ``server_names is None``), up to ``MAX_SELECTIVE_DISCOVERY_RETRIES``
+    per server per revision, without restarting healthy servers.
+
+    Args:
+        server_names: Optional collection of deployment MCP server names
+            selected by the caller. ``None`` targets all enabled servers.
+
     Returns:
         List of cached MCP tools.
     """
     while True:
         retired_pool = None
         waiting_generation = None
+        needs_selective_retry = False
         with _init_condition:
             plan = _plan_mcp_reconciliation_locked()
             if plan is not None:
@@ -1227,9 +1786,10 @@ def get_cached_mcp_tools() -> list[BaseTool]:
             # Applying a plan always clears the published cache, so this return
             # cannot skip a retirement produced above.
             if _cache_initialized:
-                return _mcp_tools_cache or []
-
-            if _initializing_generation is not None:
+                if not _has_pending_selective_retry_locked(server_names):
+                    return _mcp_tools_cache or []
+                needs_selective_retry = True
+            elif _initializing_generation is not None:
                 waiting_generation = _initializing_generation
 
         # Deliver the retirement before every wait/retry path. `reset_session_pool()`
@@ -1237,6 +1797,18 @@ def get_cached_mcp_tools() -> list[BaseTool]:
         # would otherwise strand the retired pool's owners without a close signal.
         if retired_pool is not None:
             retired_pool.close_all_sync()
+
+        if needs_selective_retry:
+            try:
+                _run_cache_coroutine(lambda: retry_missing_mcp_tools(server_names=server_names))
+            except Exception as exc:
+                logger.error("Failed to selectively retry missing MCP tools (%s)", type(exc).__name__)
+                with _init_lock:
+                    return _mcp_tools_cache or []
+            with _init_lock:
+                if _cache_initialized:
+                    return _mcp_tools_cache or []
+            continue
 
         if waiting_generation is not None:
             # Re-acquire the condition before waiting so the predicate cannot miss
@@ -1246,25 +1818,8 @@ def get_cached_mcp_tools() -> list[BaseTool]:
             continue
 
         logger.info("MCP tools not initialized, performing lazy initialization...")
-        # Only ``get_event_loop()`` may fall back to ``asyncio.run``: a
-        # ``RuntimeError`` raised *by* ``initialize_mcp_tools()`` (for example
-        # ``McpTaskConfigurationError``) must not trigger a second discovery
-        # pass that respawns every stdio server and re-fetches OAuth tokens.
         try:
-            loop: asyncio.AbstractEventLoop | None = asyncio.get_event_loop()
-        except RuntimeError:
-            loop = None
-        try:
-            if loop is None or loop.is_closed():
-                asyncio.run(initialize_mcp_tools())
-            elif loop.is_running():
-                import concurrent.futures
-
-                with concurrent.futures.ThreadPoolExecutor() as executor:
-                    future = executor.submit(asyncio.run, initialize_mcp_tools())
-                    future.result()
-            else:
-                loop.run_until_complete(initialize_mcp_tools())
+            _run_cache_coroutine(initialize_mcp_tools)
         except Exception as exc:
             # Never emit the raw exception message or traceback here. Config
             # parsing resolves ``$VAR`` values before validation and discovery
@@ -1319,10 +1874,11 @@ def _reset_mcp_tools_cache_state() -> None:
     """Reset cache state under ``_init_condition`` / ``_init_lock``."""
     global _mcp_tools_cache, _cache_initialized, _config_path, _config_signature
     global _cache_generation, _mcp_config_snapshot, _initialized_without_config
-    global _cache_reset_marker_signature, _applied_mcp_revision
+    global _cache_reset_marker_signature, _applied_mcp_revision, _selective_retry_state
 
     _mcp_tools_cache = None
     _server_tool_cache.clear()
+    _selective_retry_state = None
     _cache_initialized = False
     _config_path = None
     _config_signature = None

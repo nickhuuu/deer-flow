@@ -141,3 +141,75 @@ def test_tool_assembly_logs_diagnostics_for_non_config_failures(monkeypatch, cap
 
     assert "retired pool close failed: pipe still open" in caplog.text
     assert any(record.exc_info is not None for record in caplog.records)
+
+
+def test_tool_assembly_selectively_retries_only_missing_selected_plugins(monkeypatch, tmp_path):
+    """``get_available_tools(mcp_plugins=...)`` retries only missing servers in the request selection."""
+    from langchain_core.tools import StructuredTool
+
+    from deerflow.capabilities.runtime import installation_id
+    from deerflow.mcp import cache as cache_module
+    from deerflow.mcp import session_pool as session_pool_module
+    from deerflow.mcp.tools import ServerDiscoveryResult
+    from deerflow.tools.mcp_metadata import tag_mcp_tool
+
+    cfg = tmp_path / "extensions_config.json"
+    cfg.write_text(
+        json.dumps(
+            {
+                "mcpServers": {
+                    "alpha": {"enabled": True, "type": "http", "url": "https://alpha.test/mcp"},
+                    "beta": {"enabled": True, "type": "http", "url": "https://beta.test/mcp"},
+                    "gamma": {"enabled": True, "type": "http", "url": "https://gamma.test/mcp"},
+                },
+                "skills": {},
+            }
+        ),
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("DEER_FLOW_EXTENSIONS_CONFIG_PATH", str(cfg))
+    monkeypatch.setattr("deerflow.tools.tools.get_app_config", _make_config)
+    monkeypatch.setattr(
+        "deerflow.tools.tools.resolve_variable",
+        lambda use, _: SimpleNamespace(name="bash" if "bash" in use else "ls"),
+    )
+    monkeypatch.setattr("deerflow.mcp.user_tools.get_user_mcp_tools", lambda: ([], __import__("deerflow.config.extensions_config", fromlist=["ExtensionsConfig"]).ExtensionsConfig()))
+
+    cache_module.reset_mcp_tools_cache()
+    failing = {"beta", "gamma"}
+    calls: list[tuple[str, ...]] = []
+
+    async def fake_discover(*, extensions_config, server_names=None, session_pool=None, personal_user_id=None):
+        all_names = list(extensions_config.get_discoverable_mcp_servers())
+        selected = [name for name in all_names if server_names is None or name in set(server_names)]
+        calls.append(tuple(selected))
+        groups = {}
+        for name in selected:
+            if name in failing:
+                continue
+            tool = StructuredTool.from_function(lambda n=name: n, name=f"{name}_ping", description=name)
+            tag_mcp_tool(tool, server_name=name, transport="http")
+            groups[name] = ServerDiscoveryResult(tools=(tool,), pool=None, binding=None)
+        return groups
+
+    monkeypatch.setattr("deerflow.mcp.tools.get_mcp_tools_by_server", fake_discover)
+    alpha_id = installation_id("alpha", {})
+    beta_id = installation_id("beta", {})
+    try:
+        initial = get_available_tools(include_mcp=True, subagent_enabled=False, mcp_plugins=[alpha_id])
+        assert [tool.name for tool in initial if tool.name.endswith("_ping")] == ["alpha_ping"]
+        assert calls == [("alpha", "beta", "gamma")]
+
+        # Selecting no plugins must not retry beta or gamma.
+        empty_selection = get_available_tools(include_mcp=True, subagent_enabled=False, mcp_plugins=[])
+        assert [tool.name for tool in empty_selection if tool.name.endswith("_ping")] == []
+        assert calls == [("alpha", "beta", "gamma")]
+
+        # Beta recovers; requesting [alpha, beta] retries only beta and leaves unselected gamma untouched.
+        failing.remove("beta")
+        recovered = get_available_tools(include_mcp=True, subagent_enabled=False, mcp_plugins=[alpha_id, beta_id])
+        assert [tool.name for tool in recovered if tool.name.endswith("_ping")] == ["alpha_ping", "beta_ping"]
+        assert calls == [("alpha", "beta", "gamma"), ("beta",)]
+    finally:
+        cache_module.reset_mcp_tools_cache()
+        session_pool_module.reset_session_pool()

@@ -1,7 +1,9 @@
 import copy
+import inspect
 import itertools
 import logging
 import threading
+from collections.abc import Callable, Collection
 
 from langchain.tools import BaseTool
 from langchain_core.language_models import BaseChatModel
@@ -53,6 +55,27 @@ _HOST_GRANTED_TOOL_USES = frozenset(
         "deerflow.tools.scheduled_tasks:stop_scheduled_task",
     }
 )
+
+
+def _get_cached_mcp_tools_for_selection(
+    getter: Callable[..., list[BaseTool]],
+    selected_server_names: Collection[str] | None,
+) -> list[BaseTool]:
+    """Call ``get_cached_mcp_tools`` with ``server_names`` when supported.
+
+    Passing ``selected_server_names`` lets selective discovery retries target
+    only missing servers in the current request's plugin selection while
+    preserving backward compatibility with zero-argument test doubles.
+    """
+    if selected_server_names is None:
+        return list(getter())
+    try:
+        parameters = inspect.signature(getter).parameters
+    except (TypeError, ValueError):
+        return list(getter())
+    if "server_names" in parameters or any(parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()):
+        return list(getter(server_names=selected_server_names))
+    return list(getter())
 
 
 def _is_host_bash_tool(tool: object) -> bool:
@@ -309,20 +332,23 @@ def get_available_tools(
                 logger.error("Failed to load MCP extensions config (%s)", type(exc).__name__)
             else:
                 if extensions_config.get_discoverable_mcp_servers():
-                    if mcp_discovery_status is not None:
+                    selected_servers: set[str] | None = None
+                    if mcp_plugins is not None:
                         from deerflow.capabilities.runtime import selected_mcp_server_names
+
+                        selected_servers = selected_mcp_server_names(mcp_plugins, extensions_config)
+                    if mcp_discovery_status is not None:
                         from deerflow.runtime.user_context import resolve_runtime_user_id
 
-                        selected = None if mcp_plugins is None else selected_mcp_server_names(mcp_plugins, extensions_config)
                         discovery_user_id = mcp_user_id if mcp_user_id is not None else resolve_runtime_user_id(None)
                         expected_user_servers = [
                             name
                             for name, server in extensions_config.get_discoverable_mcp_servers().items()
-                            if server.uses_user_scoped_stdio_auth and (selected is None or name in selected) and server.user_auth.users.get(discovery_user_id, "")
+                            if server.uses_user_scoped_stdio_auth and (selected_servers is None or name in selected_servers) and server.user_auth.users.get(discovery_user_id, "")
                         ]
                         mcp_discovery_status["complete"] = not expected_user_servers
 
-                    mcp_tools = list(get_cached_mcp_tools())
+                    mcp_tools = _get_cached_mcp_tools_for_selection(get_cached_mcp_tools, selected_servers)
                     if mcp_tools:
                         logger.info(f"Using {len(mcp_tools)} cached MCP tool(s)")
 

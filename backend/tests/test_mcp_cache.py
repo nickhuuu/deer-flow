@@ -55,6 +55,7 @@ _TRACKED_GLOBALS = (
     "_cache_reset_marker_signature",
     "_applied_mcp_revision",
     "_server_tool_cache",
+    "_selective_retry_state",
 )
 
 
@@ -91,6 +92,7 @@ def cache_globals():
         "_initialized_without_config",
         "_cache_reset_marker_signature",
         "_applied_mcp_revision",
+        "_selective_retry_state",
     ):
         if hasattr(cache_module, name):
             setattr(cache_module, name, None)
@@ -1605,8 +1607,11 @@ def test_failed_task_server_discovery_publishes_healthy_tools_once(cache_globals
 
     first = cache_module.get_cached_mcp_tools()
     second = cache_module.get_cached_mcp_tools()
+    third = cache_module.get_cached_mcp_tools()
 
     assert [tool.name for tool in first] == ["healthy_search"]
     assert second == first
+    assert third == first
     assert cache_module._cache_initialized is True
-    assert sorted(discovered) == ["healthy", "reports"]
+    assert discovered.count("healthy") == 1
+    assert discovered.count("reports") == 1 + cache_module.MAX_SELECTIVE_DISCOVERY_RETRIES

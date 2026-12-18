@@ -76,6 +76,7 @@ _TRACKED_GLOBALS = (
     "_cache_reset_marker_signature",
     "_applied_mcp_revision",
     "_server_tool_cache",
+    "_selective_retry_state",
 )
 
 
@@ -124,6 +125,7 @@ def reconciler():
         "_initialized_without_config",
         "_cache_reset_marker_signature",
         "_applied_mcp_revision",
+        "_selective_retry_state",
     ):
         if hasattr(cache_module, name):
             setattr(cache_module, name, None)
