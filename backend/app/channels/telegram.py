@@ -8,8 +8,9 @@ import math
 import re
 import threading
 import time
-from collections.abc import Coroutine
+from collections.abc import Awaitable, Callable, Coroutine
 from concurrent.futures import Future
+from dataclasses import dataclass
 from typing import Any
 
 from app.channels.allowed_users import parse_allowed_users
@@ -38,6 +39,25 @@ TELEGRAM_BRIDGE_DRAIN_TIMEOUT_SECONDS = 1.0
 # Outbound listeners await sends inline. Bound each flood wait while still
 # allowing a full group rate-limit window.
 TELEGRAM_MAX_OUTBOUND_RETRY_DELAY_SECONDS = 60.0
+# At most one flood-wait retry per attachment upload so a rate-limited file
+# cannot multiply inline waits across retries or photo-to-document fallback.
+TELEGRAM_MAX_UPLOAD_RATE_LIMIT_RETRIES = 1
+_PHOTO_FALLBACK_REJECTION_REASONS = frozenset({"photo_invalid_dimensions", "image_process_failed"})
+
+
+@dataclass(slots=True)
+class _UploadRetryBudget:
+    """Shared flood-wait retry allowance across one attachment upload."""
+
+    remaining: int = TELEGRAM_MAX_UPLOAD_RATE_LIMIT_RETRIES
+
+    def consume(self) -> bool:
+        if self.remaining <= 0:
+            return False
+        self.remaining -= 1
+        return True
+
+
 STREAM_EDIT_MIN_INTERVAL_SECONDS = 1.0
 # Groups (negative chat_id) are capped at 20 messages/minute by Telegram,
 # so stream edits there must pace well below the private-chat 1 msg/s guideline.
@@ -578,6 +598,65 @@ class TelegramChannel(Channel):
             log_prefix="[Telegram]",
         )
 
+    @staticmethod
+    def _build_upload_kwargs(chat_id: int, field: str, input_file: Any, reply_to: int | None) -> dict[str, Any]:
+        kwargs: dict[str, Any] = {"chat_id": chat_id, field: input_file}
+        if reply_to:
+            kwargs["reply_to_message_id"] = reply_to
+            if chat_id > 0:
+                kwargs["allow_sending_without_reply"] = True
+        return kwargs
+
+    def _upload_retry_after_seconds(self, exc: Exception) -> float | None:
+        """Return a bounded flood-wait delay for a file upload, or None to give up.
+
+        Only explicit Telegram flood-control rejections (``RetryAfter``) carry a
+        ``retry_after`` hint. Non-finite, negative, boolean, or over-budget hints
+        return ``None`` so the upload fails immediately instead of sleeping longer
+        than ``TELEGRAM_MAX_OUTBOUND_RETRY_DELAY_SECONDS`` or retrying early.
+        """
+        raw = getattr(exc, "retry_after", None)
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            delay = float(raw.total_seconds()) if hasattr(raw, "total_seconds") else float(raw)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        if not math.isfinite(delay) or delay < 0:
+            return None
+        if delay > TELEGRAM_MAX_OUTBOUND_RETRY_DELAY_SECONDS:
+            logger.warning(
+                "[Telegram] file upload Retry-After %ss exceeds the %ss wait budget; skipping retry",
+                delay,
+                TELEGRAM_MAX_OUTBOUND_RETRY_DELAY_SECONDS,
+            )
+            return None
+        return delay
+
+    async def _send_file_operation(
+        self,
+        operation: Callable[[], Awaitable[Any]],
+        *,
+        filename: str,
+        operation_name: str,
+        retry_budget: _UploadRetryBudget,
+    ) -> Any:
+        """Run one Telegram upload call, retrying only on bounded ``RetryAfter``."""
+        while True:
+            try:
+                return await operation()
+            except Exception as exc:
+                delay = self._upload_retry_after_seconds(exc)
+                if delay is None or not retry_budget.consume():
+                    raise
+                logger.warning(
+                    "[Telegram] %s rate limited for %s; retrying once in %ss",
+                    operation_name,
+                    filename,
+                    delay,
+                )
+                await asyncio.sleep(delay)
+
     async def send_file(self, msg: OutboundMessage, attachment: ResolvedAttachment) -> bool:
         if not self._application:
             return False
@@ -600,29 +679,37 @@ class TelegramChannel(Channel):
             input_file = await asyncio.to_thread(_load_telegram_input_file, attachment.actual_path, attachment.filename)
             from telegram.error import BadRequest
 
+            retry_budget = _UploadRetryBudget()
             if attachment.is_image and attachment.size <= 10 * 1024 * 1024:
-                kwargs: dict[str, Any] = {"chat_id": chat_id, "photo": input_file}
-                if reply_to:
-                    kwargs["reply_to_message_id"] = reply_to
-                    if chat_id > 0:
-                        kwargs["allow_sending_without_reply"] = True
+                kwargs = self._build_upload_kwargs(chat_id, "photo", input_file, reply_to)
                 try:
-                    sent = await bot.send_photo(**kwargs)
+                    sent = await self._send_file_operation(
+                        lambda: bot.send_photo(**kwargs),
+                        filename=attachment.filename,
+                        operation_name="sendPhoto",
+                        retry_budget=retry_budget,
+                    )
                 except BadRequest as exc:
-                    if str(exc).casefold() not in {"photo_invalid_dimensions", "image_process_failed"}:
+                    if str(exc).casefold() not in _PHOTO_FALLBACK_REJECTION_REASONS:
                         raise
                     logger.info("[Telegram] photo rejected (%s); delivering as document: %s", exc, attachment.filename)
                     # A rejected photo can still be delivered unchanged as a file.
                     # Keep the reply target and reuse the already loaded bytes.
                     kwargs["document"] = kwargs.pop("photo")
-                    sent = await bot.send_document(**kwargs)
+                    sent = await self._send_file_operation(
+                        lambda: bot.send_document(**kwargs),
+                        filename=attachment.filename,
+                        operation_name="sendDocument",
+                        retry_budget=retry_budget,
+                    )
             else:
-                kwargs = {"chat_id": chat_id, "document": input_file}
-                if reply_to:
-                    kwargs["reply_to_message_id"] = reply_to
-                    if chat_id > 0:
-                        kwargs["allow_sending_without_reply"] = True
-                sent = await bot.send_document(**kwargs)
+                kwargs = self._build_upload_kwargs(chat_id, "document", input_file, reply_to)
+                sent = await self._send_file_operation(
+                    lambda: bot.send_document(**kwargs),
+                    filename=attachment.filename,
+                    operation_name="sendDocument",
+                    retry_budget=retry_budget,
+                )
 
             self._last_bot_message[msg.chat_id] = sent.message_id
             await self._remember_reply_thread(msg, sent.message_id)
